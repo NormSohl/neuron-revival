@@ -14,7 +14,10 @@ Everything here is new code written from observing how those programs behave.
   boot, with the real panel on a USB-serial adapter and sound on a USB audio interface. See `desktop/README.md`.
 - **Panel bridge and web pages** (`stick/relay.py`, `stick/web/`): shares the engine's panel link between the real
   panel, an on-screen Neuron panel in any browser, and a text panel; a dashboard shows output levels and sets
-  Master Volume and the audio output.
+  Master Volume, the audio output and the MIDI ports.
+- **MIDI in and out** (`launcher/neuron-midi.c`, `docs/midi.md`): the engine's own MIDI, connected to any MIDI
+  interface or USB keyboard through the ALSA sequencer, hot-plug included; activity lights and port menus on the
+  dashboard. New, not yet tested with real MIDI hardware.
 - **Bootable USB stick** (`stick/build-stick.sh`): the same setup as a live system that needs no install (Ubuntu
   24.04 based; being rebuilt and tested).
 - **Disk image → files.** Rebuild the original OS from an Acronis `.tib` backup of the Neuron disk (`tools/`).
@@ -76,6 +79,7 @@ Parameter Sets: 0 Default, 1 Stringed/Bowed, 2 Plucked & Bells, 3 Plucked & Pick
   about 24 ms from key press to sound, about 11 ms of it inside the original engine's fixed 256-frame blocks
   (`tools/latency-test.py` measures it with a loopback cable).
 - The USB stick is being rebuilt on Ubuntu 24.04 and tested.
+- MIDI in and out are written and bench-tested; testing with real MIDI hardware is next.
 - A clean-room replacement engine would remove the last dependency on the original binaries.
 
 ## Legal

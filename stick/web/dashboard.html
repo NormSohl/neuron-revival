@@ -40,6 +40,16 @@
                    border-radius:8px; padding:8px 10px; }
   .audio { display:flex; gap:10px; }
   .audio select { flex:1; min-width:0; }
+  .midiact { display:grid; gap:8px; }
+  .act { display:flex; align-items:center; gap:8px; min-width:0; background:#0b0e10; border-radius:8px; padding:8px 10px; }
+  .act b { font-weight:600; color:var(--dim); font-size:14px; min-width:2.2em; }
+  .led { flex:none; width:12px; height:12px; border-radius:50%; background:#2a3238; transition:background .25s, box-shadow .25s; }
+  .led.on { background:var(--green); box-shadow:0 0 8px var(--green); transition:none; }
+  .led.off { background:transparent; border:1px solid var(--line); }
+  .msg { color:var(--dim); font-size:13px; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .midirow { display:grid; grid-template-columns:auto 1fr; align-items:center; gap:10px; margin-top:10px; }
+  .midirow label { color:var(--dim); font-size:14px; min-width:4.5em; }
+  .midirow select { min-width:0; }
   button { background:var(--green); color:#0d1c10; border:none; font-weight:600; cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
   footer { color:var(--dim); font-size:13px; text-align:center; }
@@ -70,6 +80,19 @@
     <p class="label">Audio output</p>
     <div class="audio"><select id="audiosel" aria-label="Audio output"></select><button id="audiogo" disabled>Switch</button></div>
     <p class="note" id="audionote"></p>
+  </section>
+
+  <section class="card" id="midicard" hidden>
+    <p class="label">MIDI</p>
+    <div class="midiact">
+      <div class="act"><span class="led" id="ledIn"></span><b>In</b><span class="msg" id="msgIn">–</span></div>
+      <div class="act"><span class="led" id="ledOut"></span><b>Out</b><span class="msg" id="msgOut">–</span></div>
+    </div>
+    <div id="midisel" hidden>
+      <div class="midirow"><label for="midiin">MIDI in</label><select id="midiin"></select></div>
+      <div class="midirow"><label for="midiout">MIDI out</label><select id="midiout"></select></div>
+    </div>
+    <p class="note" id="midinote"></p>
   </section>
 
   <footer><a href="/panel">On-screen panel</a></footer>
@@ -127,7 +150,9 @@ const M = { L: {db: -Infinity, shown: MIN_DB, peak: MIN_DB, hold: 0}, R: {db: -I
 let live = false;
 function meters() {
   const lw = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/levels');
-  lw.onmessage = ev => { const d = JSON.parse(ev.data); live = !!d.lv;
+  lw.onmessage = ev => { const d = JSON.parse(ev.data);
+    if ('midi' in d) { midiActivity(d.midi); return; }
+    live = !!d.lv;
     document.getElementById('mnote').textContent = live ? 'Bar: average level. White line: recent peak. dB below full scale.'
                                                         : 'No sound data from the engine yet.';
     if (!d.lv) { M.L.db = M.R.db = -Infinity; return; }
@@ -185,6 +210,88 @@ ago.addEventListener('click', async () => {
   loadAudio();
 });
 loadAudio();
+
+// ---- MIDI: activity lights (counts from the MIDI bridge, via /ws/levels) and the in/out port menus.
+// Unlike the audio output, a MIDI change needs no engine restart: the bridge rewires at once.
+const NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const noteName = n => NOTES[n % 12] + (Math.floor(n / 12) - 1);                   // 60 = C4
+function midiText(hex) {
+  if (!hex) return '–';
+  const b = hex.match(/../g).map(x => parseInt(x, 16)), s = b[0], ch = ' · ch ' + ((s & 15) + 1);
+  switch (s >> 4) {
+    case 0x9: return b[2] ? 'Note ' + noteName(b[1]) + ' vel ' + b[2] + ch : 'Note off ' + noteName(b[1]) + ch;
+    case 0x8: return 'Note off ' + noteName(b[1]) + ch;
+    case 0xA: return 'Key pressure ' + noteName(b[1]) + ' ' + b[2] + ch;
+    case 0xB: return 'CC ' + b[1] + ' = ' + b[2] + ch;
+    case 0xC: return 'Program ' + (b[1] + 1) + ch;
+    case 0xD: return 'Pressure ' + b[1] + ch;
+    case 0xE: return 'Pitch bend ' + (((b[2] << 7) | b[1]) - 8192) + ch;
+    default:  return s === 0xF0 ? 'SysEx' : 'System ' + hex;
+  }
+}
+const MA = { In: {n: null, t: 0}, Out: {n: null, t: 0} };
+let midiUp = null;
+function midiActivity(a) {
+  const up = a !== null;
+  if (up !== midiUp) { midiUp = up; document.getElementById('midicard').hidden = false; midiNote(); }
+  for (const [k, n, hex] of up ? [['In', a[0], a[1]], ['Out', a[2], a[3]]] : [['In', null, ''], ['Out', null, '']]) {
+    const led = document.getElementById('led' + k);
+    led.classList.toggle('off', !up);
+    if (MA[k].n !== null && n !== null && n !== MA[k].n) MA[k].t = performance.now();   // something new: flash
+    MA[k].n = n;
+    document.getElementById('msg' + k).textContent = up ? midiText(hex) : '–';
+  }
+}
+(function midiLeds() {                       // hold each flash ~80 ms, then let the CSS fade it out
+  const t = performance.now();
+  for (const k of ['In', 'Out']) document.getElementById('led' + k).classList.toggle('on', t - MA[k].t < 80);
+  requestAnimationFrame(midiLeds);
+})();
+
+// "MOTU M4:MOTU M4 MIDI 1" -> "MOTU M4 MIDI 1": show the device name once (the value keeps the full name)
+const portLabel = n => { const i = n.indexOf(':'), c = n.slice(0, i), p = n.slice(i + 1); return p.startsWith(c) ? p : c + ' – ' + p; };
+const msel = { in: document.getElementById('midiin'), out: document.getElementById('midiout') };
+let midi = null, midiMsg = '';
+function midiNote() {
+  const n = document.getElementById('midinote');
+  if (midiMsg) { n.textContent = midiMsg; return; }
+  if (midiUp === false) { n.textContent = 'MIDI is off: the engine is stopped, or the MIDI bridge is not installed yet.'; return; }
+  if (!midi) { n.textContent = ''; return; }
+  const ins = midi.ports.filter(p => p.in).map(p => portLabel(p.name)), outs = midi.ports.filter(p => p.out).map(p => portLabel(p.name));
+  n.textContent = !midi.ports.length ? 'No MIDI devices found. Plug one in; it is picked up by itself.'
+    : 'Receiving from: ' + (ins.join(', ') || 'nothing') + '. Sending to: ' + (outs.join(', ') || 'nothing') + '.';
+}
+function fillMidi(dir) {
+  const sel = msel[dir], key = 'can_' + dir, cur = midi.setting[dir];
+  if (document.activeElement === sel) return;                       // don't rebuild under the user's finger
+  const want = [['all', 'All MIDI devices (automatic)'], ['none', 'None']]
+    .concat(midi.ports.filter(p => p[key]).map(p => [p.name, portLabel(p.name)]));
+  if (!want.some(o => o[0] === cur)) want.push([cur, portLabel(cur) + ' (not connected)']);
+  const sig = JSON.stringify(want);
+  if (sel.dataset.sig !== sig) {
+    sel.innerHTML = '';
+    for (const [v, txt] of want) { const o = document.createElement('option'); o.value = v; o.textContent = txt; sel.appendChild(o); }
+    sel.dataset.sig = sig;
+  }
+  sel.value = cur;
+}
+async function loadMidi() {
+  try { midi = await (await fetch('/api/midi')).json(); } catch (e) { return; }
+  document.getElementById('midicard').hidden = false;
+  if (midi.can_set) { document.getElementById('midisel').hidden = false; fillMidi('in'); fillMidi('out'); }
+  midiNote();
+}
+for (const dir of ['in', 'out']) msel[dir].addEventListener('change', async () => {
+  const dev = msel[dir].value; msel[dir].disabled = true;
+  try { const r = await (await fetch('/api/midi', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                 body: JSON.stringify({dir, dev})})).json();
+        midiMsg = r.ok ? '' : 'Could not change MIDI ' + dir + ': ' + (r.msg || 'unknown error'); }
+  catch (e) { midiMsg = 'Could not change MIDI ' + dir + ': no answer from the Neuron.'; }
+  msel[dir].disabled = false; msel[dir].blur();
+  setTimeout(loadMidi, 300);                                        // the bridge rewires within a moment
+  if (midiMsg) setTimeout(() => { midiMsg = ''; midiNote(); }, 6000);
+});
+loadMidi(); setInterval(() => { if (!document.hidden) loadMidi(); }, 3000);   // devices come and go
 </script>
 </body>
 </html>

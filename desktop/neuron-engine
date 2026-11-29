@@ -7,18 +7,23 @@
 #   neuron-engine stop | status
 #   neuron-engine set-audio auto|plughw:CARD=<id>,DEV=0   choose the sound output (takes effect at next start)
 #   neuron-engine set-buffer MS   output buffer in ms, 2-40 (default 5; takes effect at next start)
+#   neuron-engine set-midi in|out all|none|"CLIENT:PORT"   MIDI ports (dashboard menus); takes effect at once
 set -euo pipefail
 O=/opt/neuron; C=$O/chroot
+MC=/etc/neuron/midi.conf      # MIDI port choice, "in=..." and "out=..." lines; read by the bridge, never sourced
 # /etc/neuron/neuron.conf (written by install.sh, root-owned): NEURON_USER, and AUDIO_DEV = an ALSA device
 # such as plughw:M4, or auto = the first USB audio interface that can play (a webcam's mic can't).
-NEURON_USER=; AUDIO_DEV=auto; AUDIO_BUFFER_MS=5; CF=/etc/neuron/neuron.conf
+# NEURON_DATA = the folder mounted as the Neuron's home (NeuronDB etc.), default ~/neuron-run/data/neuron; it
+# must be a folder owned by NEURON_USER (e.g. on a bigger disk).
+NEURON_USER=; NEURON_DATA=; AUDIO_DEV=auto; AUDIO_BUFFER_MS=5; CF=/etc/neuron/neuron.conf
 if [ -f $CF ] && [ "$(stat -c %u:%a $CF)" = 0:644 ]; then . $CF; fi
 [[ $AUDIO_BUFFER_MS =~ ^[0-9]{1,2}$ ]] && [ "$AUDIO_BUFFER_MS" -ge 2 ] && [ "$AUDIO_BUFFER_MS" -le 40 ] || AUDIO_BUFFER_MS=5
 save_conf(){ mkdir -p /etc/neuron; local T; T=$(mktemp /etc/neuron/.conf.XXXXXX)
-  printf 'NEURON_USER=%s\nAUDIO_DEV=%s\nAUDIO_BUFFER_MS=%s\n' "$USR" "$AUDIO_DEV" "$AUDIO_BUFFER_MS" > "$T"; chmod 644 "$T"; mv "$T" $CF; }
+  printf 'NEURON_USER=%s\nNEURON_DATA=%s\nAUDIO_DEV=%s\nAUDIO_BUFFER_MS=%s\n' "$USR" "$DATA" "$AUDIO_DEV" "$AUDIO_BUFFER_MS" > "$T"
+  chmod 644 "$T"; mv "$T" $CF; }
 [ -n "$NEURON_USER" ] || { echo "no NEURON_USER in $CF: run desktop/install.sh first"; exit 1; }
 USR=$NEURON_USER; UNUM=$(id -u "$USR")
-DATA=/home/$USR/neuron-run/data/neuron           # NeuronDB lives here (owned by the user)
+DATA=${NEURON_DATA:-/home/$USR/neuron-run/data/neuron}   # the Neuron's home with its NeuronDB (owned by the user)
 check_pty(){ P=$(realpath -e -- "${1:-}" 2>/dev/null) || { echo "no such panel pty"; exit 1; }
   [[ $P =~ ^/dev/pts/[0-9]+$ ]] || { echo "panel must be a /dev/pts pty"; exit 1; }
   [ "$(stat -c %u "$P")" = "$UNUM" ] || { echo "panel pty is not $USR's"; exit 1; }; }
@@ -31,9 +36,13 @@ start)
 run)
   [ -n "${INVOCATION_ID:-}" ] || { echo "use: neuron-engine start PTY"; exit 1; }
   check_pty "${2:-}"
-  D=$(realpath -e -- "$DATA"); [[ $D == /home/$USR/* && ! -L $DATA && -d $D ]] || { echo "bad NeuronDB folder"; exit 1; }
+  D=$(realpath -e -- "$DATA") && [ -d "$D" ] && [ ! -L "$DATA" ] && [ "$(stat -c %u "$D")" = "$UNUM" ] \
+    && [[ $D != /opt/neuron* && $D != / ]] || { echo "bad NeuronDB folder: $DATA"; exit 1; }
+  # a mount left by an earlier start may point at an old NeuronDB folder: replace it
+  if mountpoint -q $C/home/neuron && [ "$(stat -c %d:%i $C/home/neuron)" != "$(stat -c %d:%i "$D")" ]; then
+    umount $C/home/neuron; fi
   mountpoint -q $C/home/neuron || mount --bind "$D" $C/home/neuron
-  export DEDICATED=0 PERF=1 ENGINE=neuron
+  export DEDICATED=0 PERF=1 ENGINE=neuron MIDI_CONF=$MC
   # straight to the USB audio interface at 44.1 kHz (no resampling, no PipeWire): AUDIO_BUFFER_MS buffer
   # (set-buffer; default 5) in 1 ms periods.
   # The player runs real-time (FIFO 10, above the engine's own threads at 1-2): at normal priority with a
@@ -55,5 +64,21 @@ set-audio)
 set-buffer)
   V=${2:-}; [[ $V =~ ^[0-9]{1,2}$ ]] && [ "$V" -ge 2 ] && [ "$V" -le 40 ] || { echo "buffer must be 2-40 ms"; exit 1; }
   AUDIO_BUFFER_MS=$V; save_conf; echo "audio buffer: $V ms (restart the Neuron to use it)" ;;
-*) echo "usage: neuron-engine start PTY | stop | status | set-audio DEV | set-buffer MS"; exit 1 ;;
+set-midi)
+  # all / none / one port's exact "client:port" name as /proc/asound/seq/clients shows it. Kept in its own
+  # file, not neuron.conf, because port names have spaces and neuron.conf is sourced as shell.
+  D=${2:-}; V=${3:-}
+  [[ $D == in || $D == out ]] || { echo "usage: neuron-engine set-midi in|out all|none|CLIENT:PORT"; exit 1; }
+  [[ $V == all || $V == none ]] || { [ ${#V} -le 120 ] && [[ $V =~ ^[[:print:]]+:[[:print:]]+$ ]]; } \
+    || { echo "bad MIDI port name: $V"; exit 1; }
+  MIN=all; MOUT=all
+  if [ -f $MC ]; then while IFS='=' read -r k v; do case $k in in) MIN=$v;; out) MOUT=$v;; esac; done < $MC; fi
+  if [ $D = in ]; then MIN=$V; else MOUT=$V; fi
+  mkdir -p /etc/neuron; T=$(mktemp /etc/neuron/.midi.XXXXXX)
+  printf 'in=%s\nout=%s\n' "$MIN" "$MOUT" > "$T"; chmod 644 "$T"; mv "$T" $MC
+  # tell a running bridge (checked by name, so a stale pid file can't signal anything else)
+  P=$(cat /run/neuron-midi.pid 2>/dev/null) && [[ $P =~ ^[0-9]+$ ]] && [ "$(cat /proc/$P/comm 2>/dev/null)" = neuron-midi ] \
+    && kill -HUP "$P"
+  echo "MIDI $D: $V" ;;
+*) echo "usage: neuron-engine start PTY | stop | status | set-audio DEV | set-buffer MS | set-midi in|out PORT"; exit 1 ;;
 esac

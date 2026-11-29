@@ -13,7 +13,7 @@ L=$REPO/launcher; SH=$REPO/shim; O=rootfs/opt/neuron
 [ -f "$IMG/p1.img" ] && [ -f "$IMG/p5.img" ] || { echo "no p1.img/p5.img in $IMG (run tools/build_disk.py first)"; exit 1; }
 mkdir -p "$W"; cd "$W"; rm -rf rootfs nchroot iso data shimbuild
 
-apt-get install -y -qq mmdebstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools dosfstools \
+apt-get install -y -qq libasound2-dev mmdebstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools dosfstools \
   e2fsprogs ubuntu-keyring gcc-multilib curl >/dev/null
 
 # Ubuntu ships Firefox and Chromium only as snaps, which a live stick can't run, so Firefox comes from
@@ -40,6 +40,7 @@ mkdir -p data/neuron; mv nchroot/home/neuron/* data/neuron/; cp "$HERE/neuron.co
 mkdir -p $O/launcher $O/shim rootfs/data rootfs/cfg
 cp -a nchroot $O/chroot
 install -m755 "$L/run_neuron.sh" $O/launcher/
+gcc -O2 -Wall -o $O/launcher/neuron-midi "$L/neuron-midi.c" -lasound   # MIDI bridge; needs libasound2-dev here
 cp shimbuild/libasound_live32.so shimbuild/libnort.so shimbuild/libnolock.so "$SH/meminfo24" $O/shim/
 cp -r "$HERE/relay.py" "$HERE/web" "$HERE/keyboard-panel.py" $O/
 install -m755 "$HERE/neuron-start.sh" "$HERE/kiosk.sh" "$HERE/kiosk-x.sh" $O/

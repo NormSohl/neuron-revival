@@ -19,6 +19,13 @@
 #                     real real-time priority (capped by ulimit -r 95, so the kernel's real-time brake still
 #                     applies), two CPU cores, the small output buffer, and the CPU in performance mode while
 #                     it runs. Memory locking stays faked (libnolock) and the memory cap stays on.
+#   MIDI=0            no MIDI. Otherwise launcher/neuron-midi (built by desktop/update-engine.sh) connects the
+#                     engine's MIDI in and out to every hardware MIDI port (e.g. the MOTU M4's 5-pin
+#                     sockets, USB keyboards), including ones plugged in later.
+#   MIDI_CONNECT=M4   connect only ports whose name contains this; MIDI_CONNECT=none connects nothing
+#                     (patch with aconnect; the engine shows up as the ALSA client "Neuron").
+#   MIDI_CONF=/etc/neuron/midi.conf  per-direction choice from the dashboard's MIDI menus ("in=..." / "out=...",
+#                     written by neuron-engine set-midi); overrides MIDI_CONNECT and can change while playing.
 # Safe mode: runs as an unprivileged user on one core; real-time and memory locking are faked (libnort).
 set -euo pipefail
 R=$(realpath "$1"); PANEL=$2; shift 2
@@ -50,11 +57,24 @@ touch "$R/dev/ttyS0"; mountpoint -q "$R/dev/ttyS0" && umount "$R/dev/ttyS0"; mou
 FIFO="$R/var/tmp/neuron_audio.fifo"; rm -f "$FIFO"; mkfifo -m 666 "$FIFO"
 exec 3<>"$R/proc/acpi/event"                      # keep a writer open so the power-button reader just waits
 "${PLAYER[@]}" < "$FIFO" & PLAYER_PID=$!
+# MIDI: the shim turns the engine's rawmidi into two pipes; neuron-midi links them to the host's MIDI ports.
+# Without the bridge the pipes just sit there and the engine plays on without MIDI.
+MI="$R/var/tmp/neuron_midi_in"; MO="$R/var/tmp/neuron_midi_out"; rm -f "$MI" "$MO"; mkfifo -m 666 "$MI" "$MO"
+MACT="$R/var/tmp/neuron_midi_activity"; rm -f "$MACT"   # dashboard's MIDI lights; exists only while the bridge runs
+MIDI_PID=
+if [ "${MIDI:-1}" != 0 ] && [ -x "$HERE/neuron-midi" ]; then
+  MA=(); case "${MIDI_CONNECT:-}" in "") ;; none) MA=(-n) ;; *) MA=(-c "$MIDI_CONNECT") ;; esac
+  MRT=(); if [ "${DEDICATED:-0}" = 1 ] || [ "${PERF:-0}" = 1 ]; then MRT=(chrt -f 10); fi
+  [ -n "${MIDI_CONF:-}" ] && MA+=(-f "$MIDI_CONF")
+  : > "$MACT"; chmod 644 "$MACT"
+  "${MRT[@]}" "$HERE/neuron-midi" -i "$MI" -o "$MO" -a "$MACT" "${MA[@]}" & MIDI_PID=$!
+  echo $MIDI_PID > /run/neuron-midi.pid          # neuron-engine set-midi sends it SIGHUP to rewire at once
+elif [ "${MIDI:-1}" != 0 ]; then echo "[neuron] no $HERE/neuron-midi: MIDI off (run desktop/update-engine.sh)" >&2; fi
 GOV=()                                            # PERF: CPU in performance mode while the engine runs
 if [ "${PERF:-0}" = 1 ]; then for g in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   [ -w "$g" ] && GOV+=("$g=$(cat "$g")") && echo performance > "$g" 2>/dev/null || true; done; fi
 restore_gov(){ local e; for e in "${GOV[@]}"; do echo "${e#*=}" > "${e%%=*}" 2>/dev/null || true; done; }
-trap 'kill $PLAYER_PID 2>/dev/null; umount "$R/dev/ttyS0" 2>/dev/null; restore_gov' EXIT
+trap 'kill $PLAYER_PID $MIDI_PID 2>/dev/null; rm -f /run/neuron-midi.pid "$MACT"; umount "$R/dev/ttyS0" 2>/dev/null; restore_gov' EXIT
 ENGINE=${ENGINE:-neuron}
 if [ "${DEDICATED:-0}" = 1 ]; then
   ulimit -r 95; ulimit -l unlimited               # raised as root, inherited by the unprivileged engine

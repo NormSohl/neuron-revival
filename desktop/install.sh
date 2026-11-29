@@ -21,7 +21,12 @@ SRC=${1:?usage: sudo bash install.sh IMAGE|keep [AUDIO_DEV]}; AUDIO=${2:-}
 if [ "$SRC" = keep ]; then KEEP=1; else KEEP=; SRC=$(realpath -e "$SRC"); fi
 USR=$SUDO_USER; UH=$(getent passwd "$USR" | cut -d: -f6); UID_=$(id -u "$USR")
 HERE=$(dirname "$(realpath "$0")"); REPO=$(dirname "$HERE"); O=/opt/neuron
-NR=$UH/neuron-run; DATA=$NR/data/neuron; W=${NEURON_WORK:-$NR/work}   # NEURON_WORK: unpack elsewhere (needs ~10 GB)
+NR=$UH/neuron-run; W=${NEURON_WORK:-$NR/work}   # NEURON_WORK: unpack elsewhere (needs ~10 GB)
+# NEURON_DATA: where the Neuron's home with its NeuronDB lives (default ~/neuron-run/data/neuron; an earlier
+# install's choice is kept), e.g. on a bigger disk. Must be (or become) a folder owned by the user.
+CF0=/etc/neuron/neuron.conf
+DATA=${NEURON_DATA:-$([ -f $CF0 ] && sed -n 's/^NEURON_DATA=\(\/[A-Za-z0-9._\/-]*\)$/\1/p' $CF0 | tail -1 || true)}
+DATA=${DATA:-$NR/data/neuron}
 say(){ printf '\n== %s\n' "$*"; }
 # The engine binds the NeuronDB, /dev/null, /dev/zero and the panel port into the chroot. None may stay
 # bound while the chroot is deleted, chowned or chmodded (that would reach the host's /dev/null or the NeuronDB).
@@ -67,7 +72,7 @@ if [ -d "$DATA/NeuronDB" ]; then echo "keeping your existing NeuronDB in $DATA"
 else mkdir -p "$DATA"; cp -a $O/chroot.new/home/neuron/. "$DATA/"; fi
 unmount_chroot
 rm -rf $O/chroot.new/home/neuron/*; rm -rf $O/chroot; mv $O/chroot.new $O/chroot
-chown -R "$USR:" "$NR"
+mkdir -p "$NR"; chown -R "$USR:" "$NR" "$DATA"
 fi
 
 say "Settings, engine helper, shims and launcher"
@@ -77,7 +82,7 @@ CF=/etc/neuron/neuron.conf; old(){ [ -f $CF ] || return 0; sed -n "s/^$1=\\([A-Z
 [ -n "$AUDIO" ] || AUDIO=$(old AUDIO_DEV); [ -n "$AUDIO" ] || AUDIO=auto
 BUF=$(old AUDIO_BUFFER_MS); [[ $BUF =~ ^[0-9]{1,2}$ ]] && [ "$BUF" -ge 2 ] && [ "$BUF" -le 40 ] || BUF=5
 T=$(mktemp /etc/neuron/.conf.XXXXXX)
-printf 'NEURON_USER=%s\nAUDIO_DEV=%s\nAUDIO_BUFFER_MS=%s\n' "$USR" "$AUDIO" "$BUF" > "$T"; chmod 644 "$T"; mv "$T" $CF
+printf 'NEURON_USER=%s\nNEURON_DATA=%s\nAUDIO_DEV=%s\nAUDIO_BUFFER_MS=%s\n' "$USR" "$DATA" "$AUDIO" "$BUF" > "$T"; chmod 644 "$T"; mv "$T" $CF
 bash "$HERE/update-engine.sh"
 unmount_chroot
 chown -R root:root $O; chmod -R go-w $O

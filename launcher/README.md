@@ -6,6 +6,8 @@
    `sudo launcher/run_neuron.sh neuron-root /dev/ttyUSB0`
    Audio plays live through `aplay` (ALSA). For PipeWire use:
    `sudo launcher/run_neuron.sh neuron-root /dev/ttyUSB0 pw-cat -p --format s32 --rate 44100 --channels 2 -`
+   MIDI: build the bridge (`gcc -O2 -o launcher/neuron-midi launcher/neuron-midi.c -lasound`, needs
+   libasound2-dev) and the launcher connects the engine to every MIDI port; see `docs/midi.md`.
 4. Without hardware: vpanel/live1.py runs the virtual panel on a pseudo-terminal and records to a WAV.
 
 Tested 2026-11-15 in Claude's cloud workspace with the virtual panel and a real-time stand-in sound card:

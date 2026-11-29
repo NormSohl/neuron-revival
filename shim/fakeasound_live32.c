@@ -1,7 +1,8 @@
 /* Stand-in libasound.so.2 for the Hartmann Neuron binary (ALSA 0.9 "old" API).
    PCM: accepts any config; mmap_writei paces to real time and appends raw
         interleaved samples to $NEURON_AUDIO_OUT (default /tmp/neuron_audio.raw).
-   RawMIDI: output bytes go to /tmp/neuron_midi_out.bin; input reads /tmp/neuron_midi_in (FIFO) if present. */
+   RawMIDI: two named pipes made by launcher/run_neuron.sh and served by launcher/neuron-midi.c on the host:
+            engine MIDI out -> /var/tmp/neuron_midi_out, engine MIDI in <- /var/tmp/neuron_midi_in. */
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/time.h>
 #include <stdio.h>
+#include <signal.h>
 int ioctl(int fd, unsigned long req, ...);
 #define FIONREAD_ 0x541B                         /* bytes waiting in a pipe (Linux, either end) */
 typedef struct { int ch, fmt, rate, period, buffer; int fd; double next; long long frames; } pcm_t;
@@ -80,17 +82,26 @@ long snd_pcm_mmap_writei(void *p, const void *buf, unsigned long frames){
       k=sprintf(b,"wall %.1f audio %.2f call_frames %lu\n",tn-t0,(double)h->frames/h->rate,frames); write(lf,b,k); last=tn;  /* no fsync: it can stall the audio thread */ } }
   if(h->fd<0){ double d=h->next-now()-(double)h->buffer/h->rate/2; if(d>0) usleep((unsigned)(d*1e6)); }
   return (long)frames; }
-/* rawmidi */
-static int mout=-1, min=-1;
+/* rawmidi. The engine writes MIDI out one byte at a time from its working threads, so a write here must never
+   block or stop it: with no bridge running (open fails), a full pipe or a bridge that went away (write fails),
+   the bytes are dropped and the pipe is tried again a second later. SIGPIPE is ignored for the same reason (a
+   write to a pipe whose reader just quit would otherwise kill the engine). Reading blocks, but only in the
+   engine's own MIDI-in thread, which does nothing else: a closed or missing pipe is reopened. */
+#define MIDI_OUT "/var/tmp/neuron_midi_out"
+#define MIDI_IN  "/var/tmp/neuron_midi_in"
+static int mout=-1, min=-1; static double mout_retry;
 int snd_rawmidi_open(void **in, void **out, const char *name, int mode){
+  void (*old)(int)=signal(SIGPIPE,SIG_IGN); if(old!=SIG_DFL && old!=SIG_ERR) signal(SIGPIPE,old);  /* keep the engine's own */
   if(in) *in=(void*)1; if(out) *out=(void*)2;
-  mout=open("/var/tmp/neuron_midi_out.bin",O_WRONLY|O_CREAT|O_TRUNC,0644);
   fprintf(stderr,"[fakeasound] rawmidi_open %s\n",name); return 0; }
 long snd_rawmidi_read(void *h, void *buf, size_t n){
-  for(;;){ if(min<0) min=open("/var/tmp/neuron_midi_in",O_RDONLY);
+  for(;;){ if(min<0) min=open(MIDI_IN,O_RDONLY);
     if(min>=0){ long r=read(min,buf,n); if(r>0) return r; close(min); min=-1; }
     sleep(1); } }
-long snd_rawmidi_write(void *h, const void *buf, size_t n){ if(mout>=0){ write(mout,buf,n);} return (long)n; }
+long snd_rawmidi_write(void *h, const void *buf, size_t n){
+  if(mout<0){ double t=now(); if(t<mout_retry) return (long)n; mout_retry=t+1; mout=open(MIDI_OUT,O_WRONLY|O_NONBLOCK); }
+  if(mout>=0 && write(mout,buf,n)<0){ close(mout); mout=-1; }
+  return (long)n; }
 int snd_rawmidi_drain(void *h){ return 0; }
 int snd_rawmidi_close(void *h){ return 0; }
 const char *snd_strerror(int e){ return "fakeasound error"; }

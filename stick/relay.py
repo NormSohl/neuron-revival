@@ -6,6 +6,8 @@ sends (LEDs, main LCD, section displays) is kept as panel state and passed on to
   - web pages (WebSocket /ws): the dashboard at / and the virtual panel at /panel, on this PC's
     screen, an iPad, a tablet...
 Output meters: the engine's sound shim writes levels to NEURON_LEVELS; /ws/levels streams them.
+MIDI: the MIDI bridge (launcher/neuron-midi) writes message counts next to it; /ws/levels streams those too,
+for the dashboard's activity lights. /api/midi lists MIDI ports and sets which ones the bridge connects.
   - raw panel-protocol clients on /run/neuron/panel.sock (e.g. the text keyboard panel)
   - optionally the real Neuron panel on a serial port (REAL_PANEL=/dev/ttyUSB0)
 Web pages can also listen to the sound (WebSocket /audio): while anyone listens, pw-record captures what
@@ -24,6 +26,8 @@ ASOUND = os.environ.get('NEURON_ASOUND', '/proc/asound')
 ENGINE = os.environ.get('NEURON_ENGINE', '/usr/local/sbin/neuron-engine')
 SUDO = shlex.split(os.environ.get('NEURON_SUDO', 'sudo -n'))
 CONF = os.environ.get('NEURON_CONF', '/etc/neuron/neuron.conf')
+MIDI_CONF = os.environ.get('NEURON_MIDI_CONF', '/etc/neuron/midi.conf')
+MIDI_ACT = os.environ.get('NEURON_MIDI_ACT', os.path.join(os.path.dirname(LEVELS), 'neuron_midi_activity'))
 
 from aiohttp import web
 
@@ -250,6 +254,66 @@ async def audio_set(request):
     print('audio output ->', dev, '(engine restart rc=%d)' % rc, flush=True)
     return web.json_response({'ok': rc == 0, 'msg': msg if rc == 0 else msg2})
 
+# ---------------------------------------------------------------- MIDI ports and the bridge's selection
+def midi_ports():
+    """Hardware MIDI ports from the kernel's sequencer list, plus where the bridge (client "Neuron") is.
+    Returns (ports, bridge_up). Each port: {'name': 'client:port', 'can_in', 'can_out', 'in', 'out'}, where
+    can_in = it can send MIDI to the Neuron, can_out = it can receive from it, and in/out = connected now."""
+    try: text = open(ASOUND + '/seq/clients').read()
+    except OSError: return [], False
+    clients = []                                       # [cid, cname, kernel, [(pid, pname, flags, to, frm)]]
+    for l in text.splitlines():
+        m = re.match(r'Client\s+(\d+) : "(.*)" \[(\w+)', l)
+        if m: clients.append([int(m.group(1)), m.group(2), m.group(3) == 'Kernel', []]); continue
+        m = re.match(r'\s+Port\s+(\d+) : "(.*)" \((....)\)', l)
+        if m and clients: clients[-1][3].append([int(m.group(1)), m.group(2), m.group(3), set(), set()]); continue
+        m = re.match(r'\s+(Connecting To|Connected From): (.*)', l)
+        if m and clients and clients[-1][3]:
+            addrs = {(int(a), int(b)) for a, b in re.findall(r'(\d+):(\d+)', m.group(2))}
+            clients[-1][3][-1][3 if m.group(1) == 'Connecting To' else 4] |= addrs
+    bridge = {(cid, p[0]) for cid, name, kern, ports in clients if name == 'Neuron' and not kern for p in ports}
+    out = []
+    for cid, cname, kern, ports in clients:
+        if not kern or cid == 0 or cname == 'Midi Through': continue
+        for pid, pname, flags, to, frm in ports:
+            out.append({'name': cname + ':' + pname, 'can_in': flags[0] == 'R', 'can_out': flags[1] == 'W',
+                        'in': bool(to & bridge), 'out': bool(frm & bridge)})
+    return out, bool(bridge)
+
+def midi_setting():
+    s = {'in': 'all', 'out': 'all'}
+    try:
+        for l in open(MIDI_CONF):
+            k, _, v = l.rstrip('\r\n').partition('=')
+            if k in s and v: s[k] = v
+    except OSError: pass
+    return s
+
+async def midi_get(request):
+    ports, up = midi_ports()
+    return web.json_response({'setting': midi_setting(), 'ports': ports, 'bridge': up,
+                              'can_set': os.access(ENGINE, os.X_OK)})
+
+async def midi_set(request):
+    if not os.access(ENGINE, os.X_OK): return web.json_response({'ok': False, 'msg': 'not available on this setup'}, status=400)
+    try: d = await request.json(); direction, dev = d.get('dir'), d.get('dev', '')
+    except (ValueError, AttributeError): direction, dev = None, ''
+    if direction not in ('in', 'out'): return web.json_response({'ok': False, 'msg': 'bad direction'}, status=400)
+    key = 'can_' + direction
+    if dev not in ('all', 'none') and dev not in [p['name'] for p in midi_ports()[0] if p[key]]:
+        return web.json_response({'ok': False, 'msg': 'unknown MIDI port'}, status=400)
+    rc, msg = await run(*SUDO, ENGINE, 'set-midi', direction, dev)
+    print('MIDI', direction, '->', dev, '(rc=%d)' % rc, flush=True)
+    return web.json_response({'ok': rc == 0, 'msg': msg})
+
+def midi_activity():
+    """[in_count, in_last_hex, out_count, out_last_hex] from the bridge, or None if it isn't running."""
+    try:
+        with open(MIDI_ACT) as f: v = f.readline().split()
+        if not v: return [0, '', 0, '']                # bridge started, nothing written yet
+        return [int(v[0]), v[1].strip('-'), int(v[2]), v[3].strip('-')]
+    except (OSError, ValueError, IndexError): return None
+
 # ---------------------------------------------------------------- output meters
 async def levels_ws(request):
     ws = web.WebSocketResponse(heartbeat=20); await ws.prepare(request)
@@ -276,6 +340,21 @@ async def levels_loop():
         if stamp == last and live: continue
         last = stamp
         msg = json.dumps({'lv': v if live else None})
+        for ws in list(level_clients):
+            try: await ws.send_str(msg)
+            except Exception: level_clients.discard(ws)
+
+async def midi_act_loop():
+    """~30 times a second: send the bridge's MIDI counts to the dashboards when they change (and every
+    second anyway, so a page that just opened learns whether the bridge is there)."""
+    last, sent = object(), 0
+    while True:
+        await asyncio.sleep(0.033)
+        if not level_clients: last = object(); continue
+        a = midi_activity()
+        if a == last and time.time() - sent < 1: continue
+        last, sent = a, time.time()
+        msg = json.dumps({'midi': a})
         for ws in list(level_clients):
             try: await ws.send_str(msg)
             except Exception: level_clients.discard(ws)
@@ -353,6 +432,8 @@ async def main():
     app.router.add_get('/ws/levels', levels_ws)
     app.router.add_get('/api/audio', audio_get)
     app.router.add_post('/api/audio', audio_set)
+    app.router.add_get('/api/midi', midi_get)
+    app.router.add_post('/api/midi', midi_set)
     app.router.add_get('/audio', audio_handler)
     app.router.add_static('/static/', WEB)
     runner = web.AppRunner(app); await runner.setup()
@@ -360,6 +441,7 @@ async def main():
     print(f'relay ready: engine pty {spath}, web on port {PORT}', flush=True)
     asyncio.create_task(hello_loop())
     asyncio.create_task(levels_loop())
+    asyncio.create_task(midi_act_loop())
     if REAL: asyncio.create_task(real_watch_loop())
     await broadcast_loop()
 
