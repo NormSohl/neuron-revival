@@ -87,5 +87,9 @@ The Neuron software and MODELmaker belong to their rights holders; they are **no
 This project exists to keep instruments that owners already paid for working, i.e. for interoperability.
 If you hold the rights and want something changed, please open an issue.
 
+## Feedback
+
+Questions, bug reports and ideas: **[feedback@sohl.com](mailto:feedback@sohl.com?subject=Feedback%3A%20Neuron%20Revival)**.
+
 ## License
 The code and documents in this repository: MIT (see `LICENSE`).
